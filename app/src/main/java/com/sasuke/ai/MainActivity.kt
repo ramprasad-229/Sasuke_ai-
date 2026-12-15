@@ -9,9 +9,14 @@ import android.graphics.Color
 import android.os.Bundle
 import android.speech.RecognizerIntent
 import android.speech.tts.TextToSpeech
+import android.text.InputType
 import android.view.Gravity
 import android.view.inputmethod.InputMethodManager
 import android.widget.*
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.*
 
@@ -28,6 +33,8 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
     private val prefs by lazy {
         getSharedPreferences("sasuke_data", MODE_PRIVATE)
     }
+
+    private val history = mutableListOf<Pair<String, String>>()
 
     private val notes = mutableListOf<String>()
     private val tasks = mutableListOf<String>()
@@ -88,7 +95,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             orientation = LinearLayout.HORIZONTAL
         }
 
-        listOf("Tools", "Notes", "Tasks").forEach { name ->
+        listOf("Tools", "Notes", "Tasks", "AI").forEach { name ->
             val button = Button(this).apply {
                 text = name
                 setOnClickListener { openSection(name) }
@@ -133,7 +140,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         setContentView(outer)
     }
 
-    private fun addMessage(who: String, message: String) {
+    private fun addMessage(who: String, message: String): TextView {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(14, 10, 14, 10)
@@ -159,6 +166,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         val params = LinearLayout.LayoutParams(-1, -2)
         params.bottomMargin = 10
         messages.addView(card, params)
+        return body
     }
 
     private fun sendMessage() {
@@ -168,11 +176,20 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         input.setText("")
         addMessage("YOU", question)
 
-        val answer = respond(question)
-        addMessage("SASUKE", answer)
-
-        if (::tts.isInitialized) {
-            tts.speak(answer, TextToSpeech.QUEUE_FLUSH, null, "reply")
+        val local = respond(question)
+        if (local != null) {
+            addMessage("SASUKE", local)
+            speak(local)
+        } else if (prefs.getString("ai_key", "").isNullOrBlank()) {
+            val msg = "I can't answer that offline. Tap AI at the bottom and add your free Gemini API key to turn on my AI brain."
+            addMessage("SASUKE", msg)
+            speak(msg)
+        } else {
+            val body = addMessage("SASUKE", "Thinking...")
+            askGemini(question) { reply ->
+                body.text = reply
+                speak(reply)
+            }
         }
 
         val keyboard = getSystemService(
@@ -182,7 +199,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         keyboard.hideSoftInputFromWindow(input.windowToken, 0)
     }
 
-    private fun respond(raw: String): String {
+    private fun respond(raw: String): String? {
         val q = raw.lowercase(Locale.getDefault())
 
         return when {
@@ -225,9 +242,159 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
                 "Opening tools."
             }
 
-            else ->
-                "I can handle basic offline commands. Type help to see my commands."
+            else -> null
         }
+    }
+
+    private fun speak(text: String) {
+        if (::tts.isInitialized) {
+            tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "reply")
+        }
+    }
+
+    private fun askGemini(question: String, onDone: (String) -> Unit) {
+        val key = prefs.getString("ai_key", "").orEmpty().trim()
+        val model = prefs.getString("ai_model", DEFAULT_MODEL).orEmpty().trim()
+            .ifBlank { DEFAULT_MODEL }
+
+        history.add("user" to question)
+        while (history.size > 12) {
+            history.removeAt(0)
+            history.removeAt(0)
+        }
+        val turns = history.toList()
+
+        Thread {
+            var reply: String
+            var ok = false
+            try {
+                val contents = JSONArray()
+                turns.forEachIndexed { i, (role, text) ->
+                    val sent = if (i == 0) PERSONA + "\n\n" + text else text
+                    contents.put(
+                        JSONObject()
+                            .put("role", role)
+                            .put(
+                                "parts",
+                                JSONArray().put(JSONObject().put("text", sent))
+                            )
+                    )
+                }
+                val payload = JSONObject().put("contents", contents).toString()
+
+                val conn = URL(
+                    "https://generativelanguage.googleapis.com/v1beta/models/" +
+                        model + ":generateContent"
+                ).openConnection() as HttpURLConnection
+                conn.requestMethod = "POST"
+                conn.connectTimeout = 15000
+                conn.readTimeout = 40000
+                conn.doOutput = true
+                conn.setRequestProperty("Content-Type", "application/json")
+                conn.setRequestProperty("x-goog-api-key", key)
+                conn.outputStream.use { it.write(payload.toByteArray()) }
+
+                val code = conn.responseCode
+                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                val raw = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+                conn.disconnect()
+
+                if (code in 200..299) {
+                    val parts = JSONObject(raw).getJSONArray("candidates")
+                        .getJSONObject(0).getJSONObject("content")
+                        .getJSONArray("parts")
+                    val sb = StringBuilder()
+                    for (i in 0 until parts.length()) {
+                        sb.append(parts.getJSONObject(i).optString("text"))
+                    }
+                    reply = sb.toString().trim()
+                    if (reply.isEmpty()) {
+                        reply = "I got an empty answer. Try rephrasing."
+                    } else {
+                        ok = true
+                    }
+                } else {
+                    val detail = try {
+                        JSONObject(raw).getJSONObject("error").getString("message")
+                    } catch (e: Exception) {
+                        ""
+                    }
+                    reply = when (code) {
+                        400, 401, 403 ->
+                            "Google rejected the request. Check your API key and model name in AI settings. $detail"
+                        404 ->
+                            "That model name wasn't found. Check the model name in AI settings."
+                        429 ->
+                            "Free-tier limit reached. Wait a bit and try again."
+                        else -> "AI error ($code). $detail"
+                    }.trim()
+                }
+            } catch (e: Exception) {
+                reply = "I couldn't reach the AI. Check your internet connection."
+            }
+
+            runOnUiThread {
+                if (ok) {
+                    history.add("model" to reply)
+                } else if (history.isNotEmpty() && history.last().first == "user") {
+                    history.removeAt(history.size - 1)
+                }
+                onDone(reply)
+            }
+        }.start()
+    }
+
+    private fun showAiSettings() {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(40, 20, 40, 0)
+        }
+        val hasKey = !prefs.getString("ai_key", "").isNullOrBlank()
+
+        val keyField = EditText(this).apply {
+            hint = if (hasKey) "Key saved. Paste a new one to replace" else "Paste Gemini API key"
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.GRAY)
+            setSingleLine(true)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+        val modelField = EditText(this).apply {
+            hint = "Model name"
+            setText(prefs.getString("ai_model", DEFAULT_MODEL))
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.GRAY)
+            setSingleLine(true)
+        }
+        box.addView(keyField)
+        box.addView(modelField)
+
+        AlertDialog.Builder(this)
+            .setTitle("AI brain (Gemini)")
+            .setMessage("Get a free key at aistudio.google.com. It is stored only on this phone.")
+            .setView(box)
+            .setPositiveButton("Save") { _, _ ->
+                val editor = prefs.edit()
+                val k = keyField.text.toString().trim()
+                if (k.isNotEmpty()) editor.putString("ai_key", k)
+                val m = modelField.text.toString().trim()
+                editor.putString("ai_model", m.ifBlank { DEFAULT_MODEL })
+                editor.apply()
+                addMessage("SASUKE", "AI settings saved.")
+            }
+            .setNeutralButton("Remove key") { _, _ ->
+                prefs.edit().remove("ai_key").apply()
+                history.clear()
+                addMessage("SASUKE", "API key removed.")
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    companion object {
+        const val DEFAULT_MODEL = "gemini-3.8-flash"
+        const val PERSONA =
+            "You are SASUKE, a concise, helpful personal assistant on an Android phone. " +
+                "Keep answers short and easy to read aloud."
     }
 
     private fun calculate(expression: String): String? {
@@ -307,6 +474,8 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
                     }
                     addMessage("SASUKE", result)
                 }.show()
+
+            "AI" -> showAiSettings()
 
             "Notes" -> showList("Notes", notes)
             "Tasks" -> showList("Tasks", tasks)
